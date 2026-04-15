@@ -18,6 +18,8 @@
 
 package org.apache.flink.enricher.kafka;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.failure.FailureEnricher;
 import org.apache.flink.core.failure.FailureEnricherFactory;
@@ -25,61 +27,87 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
+import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
+import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse;
+import software.amazon.awssdk.http.apache.ApacheHttpClient;
 
+import java.util.Map;
 import java.util.Properties;
 
 /**
  * Factory for {@link KafkaDiagnosticsFailureEnricher}.
  *
- * <p>Reads Flink configuration, builds the Kafka {@link Properties}, and constructs the enricher.
- * Registered via Java SPI in {@code META-INF/services/org.apache.flink.core.failure.FailureEnricherFactory}.
+ * <p>Mirrors the authentication approach of the PyFlink app's {@code kafka_util.get_basic_config()}:
+ * SASL credentials are fetched at startup from <strong>AWS Secrets Manager</strong> rather than
+ * being placed in plain text in {@code flink-conf.yaml}. The secret must be a JSON object with
+ * {@code username} and {@code password} fields — the same format used by the Python app.
  *
- * <h3>Minimal flink-conf.yaml</h3>
- *
+ * <p>The generated {@code sasl.jaas.config} uses the standard (non-shaded) PlainLoginModule path
+ * because the enricher bundles its own {@code kafka-clients} in an isolated plugin ClassLoader:
  * <pre>
- * jobmanager.failure-enrichers: org.apache.flink.enricher.kafka.KafkaDiagnosticsFailureEnricher
- * failure-enricher.kafka.bootstrap-servers: broker1:9092,broker2:9092
- * </pre>
- *
- * <h3>Full example with SASL/SSL</h3>
- *
- * <pre>
- * jobmanager.failure-enrichers: org.apache.flink.enricher.kafka.KafkaDiagnosticsFailureEnricher
- * failure-enricher.kafka.bootstrap-servers: broker1:9092
- * failure-enricher.kafka.topic: flink-diagnostics
- * failure-enricher.kafka.acks: all
- * failure-enricher.kafka.retries: 5
- * failure-enricher.kafka.linger-ms: 50
- * failure-enricher.kafka.max-stack-trace-length: 8192
- * # Pass-through Kafka producer properties:
- * failure-enricher.kafka.producer.security.protocol: SASL_SSL
- * failure-enricher.kafka.producer.sasl.mechanism: PLAIN
- * failure-enricher.kafka.producer.sasl.jaas.config: >
  *   org.apache.kafka.common.security.plain.PlainLoginModule required
- *   username="user" password="secret";
+ *     serviceName="Kafka" username="..." password="...";
  * </pre>
+ *
+ * <h3>Minimal flink-conf.yaml (Confluent Cloud)</h3>
+ * <pre>
+ * jobmanager.failure-enrichers: org.apache.flink.enricher.kafka.KafkaDiagnosticsFailureEnricher
+ * failure-enricher.kafka.bootstrap-servers: lkc-xxx.us-east-1.aws.glb.confluent.cloud:9092
+ * failure-enricher.kafka.sasl.aws-secret-name: confluent_affirm-live-chrono-producer-client
+ * </pre>
+ *
+ * <p>The {@code security-protocol} (default {@code SASL_SSL}) and {@code sasl-mechanism}
+ * (default {@code PLAIN}) match Confluent Cloud and can be overridden if needed.
+ *
+ * <h3>Pass-through escape hatch</h3>
+ * Any Flink config key with prefix {@value KafkaDiagnosticsOptions#KAFKA_PRODUCER_PASSTHROUGH_PREFIX}
+ * is forwarded directly to the Kafka producer. Pass-through values override secrets-derived values,
+ * allowing per-environment overrides without changing code.
  */
 public class KafkaDiagnosticsFailureEnricherFactory implements FailureEnricherFactory {
 
     private static final Logger LOG =
             LoggerFactory.getLogger(KafkaDiagnosticsFailureEnricherFactory.class);
 
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final TypeReference<Map<String, String>> STRING_MAP =
+            new TypeReference<Map<String, String>>() {};
+
     @Override
     public FailureEnricher createFailureEnricher(Configuration conf) {
         String topic = conf.get(KafkaDiagnosticsOptions.TOPIC);
         int maxStackTraceLength = conf.get(KafkaDiagnosticsOptions.MAX_STACK_TRACE_LENGTH);
 
-        Properties kafkaProps = buildKafkaProperties(conf);
+        // IMPORTANT: never let initialization failures crash the cluster entrypoint.
+        // If Secrets Manager is unreachable or IAM permissions are missing, the enricher
+        // degrades to a no-op that logs the reason — failures are still tracked by Flink,
+        // just not forwarded to Kafka.
+        try {
+            Properties kafkaProps = buildKafkaProperties(conf);
 
-        LOG.info(
-                "Creating KafkaDiagnosticsFailureEnricher — topic='{}', bootstrap.servers='{}'",
-                topic,
-                kafkaProps.getProperty("bootstrap.servers", "<not set>"));
+            LOG.info(
+                    "Creating KafkaDiagnosticsFailureEnricher — topic='{}', bootstrap.servers='{}'",
+                    topic,
+                    kafkaProps.getProperty("bootstrap.servers", "<not set>"));
 
-        KafkaProducer<String, String> producer =
-                new KafkaProducer<>(kafkaProps, new StringSerializer(), new StringSerializer());
+            KafkaProducer<String, String> producer =
+                    new KafkaProducer<>(kafkaProps, new StringSerializer(), new StringSerializer());
 
-        return new KafkaDiagnosticsFailureEnricher(producer, topic, maxStackTraceLength);
+            return new KafkaDiagnosticsFailureEnricher(producer, topic, maxStackTraceLength);
+
+        } catch (Exception e) {
+            LOG.error(
+                    "KafkaDiagnosticsFailureEnricher could not be initialized — "
+                            + "enricher is DISABLED for this session. "
+                            + "Failures will NOT be forwarded to Kafka topic '{}'. "
+                            + "Cause: {}",
+                    topic,
+                    e.getMessage(),
+                    e);
+            return new DisabledKafkaDiagnosticsEnricher(e.getMessage());
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -91,7 +119,10 @@ public class KafkaDiagnosticsFailureEnricherFactory implements FailureEnricherFa
      *
      * <p>Order of precedence (highest wins):
      * <ol>
-     *   <li>Pass-through keys under {@value KafkaDiagnosticsOptions#KAFKA_PRODUCER_PASSTHROUGH_PREFIX}
+     *   <li>Pass-through keys under
+     *       {@value KafkaDiagnosticsOptions#KAFKA_PRODUCER_PASSTHROUGH_PREFIX}
+     *   <li>SASL properties derived from AWS Secrets Manager (when
+     *       {@link KafkaDiagnosticsOptions#SASL_AWS_SECRET_NAME} is set)
      *   <li>Named options ({@code acks}, {@code retries}, {@code linger.ms})
      *   <li>Built-in defaults from {@link KafkaDiagnosticsOptions}
      * </ol>
@@ -115,7 +146,45 @@ public class KafkaDiagnosticsFailureEnricherFactory implements FailureEnricherFa
         props.setProperty("retries", String.valueOf(conf.get(KafkaDiagnosticsOptions.RETRIES)));
         props.setProperty("linger.ms", String.valueOf(conf.get(KafkaDiagnosticsOptions.LINGER_MS)));
 
-        // --- Pass-through: strip prefix and forward directly to Kafka ---
+        // --- SASL via AWS Secrets Manager (mirrors kafka_util.get_basic_config) ---
+        String secretName = conf.get(KafkaDiagnosticsOptions.SASL_AWS_SECRET_NAME);
+        if (secretName != null && !secretName.trim().isEmpty()) {
+            String region = conf.get(KafkaDiagnosticsOptions.SASL_AWS_REGION);
+            String mechanism = conf.get(KafkaDiagnosticsOptions.SASL_MECHANISM);
+            String securityProtocol = conf.get(KafkaDiagnosticsOptions.SECURITY_PROTOCOL);
+
+            LOG.info(
+                    "Fetching SASL credentials from AWS Secrets Manager — secret='{}', region='{}'",
+                    secretName,
+                    region);
+
+            Map<String, String> saslCreds = fetchSaslCreds(buildSecretsManagerClient(region), secretName);
+
+            // Match the jaas.config format from kafka_util.py:
+            //   PlainLoginModule required serviceName="Kafka" username="..." password="...";
+            // We use the standard (non-shaded) path because the enricher's plugin ClassLoader
+            // contains its own bundled kafka-clients — unlike flink-connector-kafka which needs
+            // the shaded org.apache.flink.kafka.shaded.* path.
+            String loginModule = "org.apache.kafka.common.security.plain.PlainLoginModule";
+            String jaasConfig =
+                    loginModule
+                            + " required"
+                            + " serviceName=\"Kafka\""
+                            + " username=\"" + saslCreds.get("username") + "\""
+                            + " password=\"" + saslCreds.get("password") + "\";";
+
+            props.setProperty("security.protocol", securityProtocol);
+            props.setProperty("sasl.mechanism", mechanism);
+            props.setProperty("sasl.jaas.config", jaasConfig);
+
+            LOG.info(
+                    "SASL configured — protocol='{}', mechanism='{}', username='{}' (password redacted)",
+                    securityProtocol,
+                    mechanism,
+                    saslCreds.get("username"));
+        }
+
+        // --- Pass-through: strip prefix and forward directly to Kafka (highest precedence) ---
         String prefix = KafkaDiagnosticsOptions.KAFKA_PRODUCER_PASSTHROUGH_PREFIX;
         conf.toMap()
                 .forEach(
@@ -123,20 +192,59 @@ public class KafkaDiagnosticsFailureEnricherFactory implements FailureEnricherFa
                             if (key.startsWith(prefix)) {
                                 String kafkaKey = key.substring(prefix.length());
                                 props.setProperty(kafkaKey, value);
-                                // Mask sensitive values in logs
-                                String logValue =
-                                        (kafkaKey.contains("password")
-                                                        || kafkaKey.contains("secret")
-                                                        || kafkaKey.contains("jaas"))
-                                                ? "***"
-                                                : value;
+                                boolean sensitive =
+                                        kafkaKey.contains("password")
+                                                || kafkaKey.contains("secret")
+                                                || kafkaKey.contains("jaas");
                                 LOG.debug(
                                         "Kafka producer pass-through: '{}' = '{}'",
                                         kafkaKey,
-                                        logValue);
+                                        sensitive ? "***" : value);
                             }
                         });
 
         return props;
+    }
+
+    /**
+     * Fetches SASL credentials from AWS Secrets Manager.
+     *
+     * <p>The secret must be a JSON object with {@code username} and {@code password} string fields,
+     * matching the format produced by Affirm's Confluent Cloud API key secrets — the same format
+     * that {@code kafka_util.get_sasl_creds()} in the PyFlink app expects.
+     *
+     * @param client pre-built Secrets Manager client (injectable for testing)
+     * @param secretName AWS Secrets Manager secret identifier
+     * @return map with at least {@code username} and {@code password} keys
+     */
+    Map<String, String> fetchSaslCreds(SecretsManagerClient client, String secretName) {
+        try {
+            GetSecretValueResponse response =
+                    client.getSecretValue(
+                            GetSecretValueRequest.builder().secretId(secretName).build());
+            return OBJECT_MAPPER.readValue(response.secretString(), STRING_MAP);
+        } catch (Exception e) {
+            throw new RuntimeException(
+                    "Failed to fetch SASL credentials from AWS Secrets Manager"
+                            + " (secret='"
+                            + secretName
+                            + "'). Ensure the JobManager's IAM role has"
+                            + " secretsmanager:GetSecretValue permission on this secret.",
+                    e);
+        } finally {
+            client.close();
+        }
+    }
+
+    /**
+     * Builds an AWS Secrets Manager client using the URL-connection HTTP client (no Netty).
+     *
+     * <p>Protected to allow injection of a mock client in unit tests.
+     */
+    protected SecretsManagerClient buildSecretsManagerClient(String region) {
+        return SecretsManagerClient.builder()
+                .region(Region.of(region))
+                .httpClientBuilder(ApacheHttpClient.builder())
+                .build();
     }
 }

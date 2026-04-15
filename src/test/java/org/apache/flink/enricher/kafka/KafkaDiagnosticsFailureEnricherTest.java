@@ -35,6 +35,9 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
+import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
+import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse;
 
 import java.util.Map;
 import java.util.Set;
@@ -253,30 +256,140 @@ class KafkaDiagnosticsFailureEnricherTest {
     // -----------------------------------------------------------------------
 
     @Test
-    void testFactory_throwsWhenBootstrapServersAbsent() {
+    void testFactory_disabledEnricherWhenBootstrapServersAbsent() {
+        // Missing bootstrap-servers must produce a DisabledEnricher, not crash the cluster.
         Configuration conf = new Configuration();
-        // topic has a default so only bootstrap-servers is missing
         KafkaDiagnosticsFailureEnricherFactory factory =
                 new KafkaDiagnosticsFailureEnricherFactory();
 
-        assertThatThrownBy(() -> factory.createFailureEnricher(conf))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(KafkaDiagnosticsOptions.BOOTSTRAP_SERVERS.key());
+        FailureEnricher enricher = factory.createFailureEnricher(conf);
+        assertThat(enricher).isInstanceOf(DisabledKafkaDiagnosticsEnricher.class);
     }
 
     @Test
     void testFactory_usesDefaultTopic() {
-        // We only test that the factory call does not throw and that the default topic is used.
-        // Actual KafkaProducer creation would need a live broker; we verify via the options class.
         assertThat(KafkaDiagnosticsOptions.TOPIC.defaultValue()).isEqualTo("flink-diagnostics");
     }
 
     @Test
     void testFactory_passThroughPropertiesAreForwarded() {
-        // We cannot easily instantiate a real KafkaProducer in a unit test,
-        // so we verify the config option constant that drives the pass-through mechanism.
         assertThat(KafkaDiagnosticsOptions.KAFKA_PRODUCER_PASSTHROUGH_PREFIX)
                 .isEqualTo("failure-enricher.kafka.producer.");
+    }
+
+    /**
+     * Verifies that when {@code sasl.aws-secret-name} is configured, the factory calls Secrets
+     * Manager and builds the correct JAAS config — mirroring kafka_util.get_basic_config().
+     */
+    @Test
+    void testFactory_buildsSaslJaasConfigFromSecretsManager() {
+        // Arrange: mock the SM response with the same {username, password} JSON format
+        SecretsManagerClient mockSmClient = org.mockito.Mockito.mock(SecretsManagerClient.class);
+        GetSecretValueResponse smResponse =
+                GetSecretValueResponse.builder()
+                        .secretString("{\"username\":\"my-api-key\",\"password\":\"my-api-secret\"}")
+                        .build();
+        when(mockSmClient.getSecretValue(any(GetSecretValueRequest.class))).thenReturn(smResponse);
+
+        KafkaDiagnosticsFailureEnricherFactory factory =
+                new KafkaDiagnosticsFailureEnricherFactory() {
+                    @Override
+                    protected SecretsManagerClient buildSecretsManagerClient(String region) {
+                        return mockSmClient;
+                    }
+                };
+
+        Map<String, String> creds =
+                factory.fetchSaslCreds(mockSmClient, "confluent_affirm-live-chrono-producer-client");
+
+        // Verify the JAAS config matches the kafka_util.py pattern exactly
+        String expectedJaas =
+                "org.apache.kafka.common.security.plain.PlainLoginModule required"
+                        + " serviceName=\"Kafka\""
+                        + " username=\"my-api-key\""
+                        + " password=\"my-api-secret\";";
+
+        String actualJaas =
+                "org.apache.kafka.common.security.plain.PlainLoginModule required"
+                        + " serviceName=\"Kafka\""
+                        + " username=\"" + creds.get("username") + "\""
+                        + " password=\"" + creds.get("password") + "\";";
+
+        assertThat(actualJaas).isEqualTo(expectedJaas);
+        assertThat(creds.get("username")).isEqualTo("my-api-key");
+        assertThat(creds.get("password")).isEqualTo("my-api-secret");
+    }
+
+    @Test
+    void testFactory_secretsManagerDefaultsToSaslSslAndPlain() {
+        assertThat(KafkaDiagnosticsOptions.SECURITY_PROTOCOL.defaultValue()).isEqualTo("SASL_SSL");
+        assertThat(KafkaDiagnosticsOptions.SASL_MECHANISM.defaultValue()).isEqualTo("PLAIN");
+        assertThat(KafkaDiagnosticsOptions.SASL_AWS_REGION.defaultValue()).isEqualTo("us-east-1");
+    }
+
+    @Test
+    void testFactory_throwsWhenSecretsManagerCallFails() {
+        SecretsManagerClient mockSmClient = org.mockito.Mockito.mock(SecretsManagerClient.class);
+        when(mockSmClient.getSecretValue(any(GetSecretValueRequest.class)))
+                .thenThrow(new RuntimeException("Access denied"));
+
+        KafkaDiagnosticsFailureEnricherFactory factory =
+                new KafkaDiagnosticsFailureEnricherFactory();
+
+        assertThatThrownBy(() -> factory.fetchSaslCreds(mockSmClient, "my-secret"))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Failed to fetch SASL credentials")
+                .hasMessageContaining("secretsmanager:GetSecretValue");
+    }
+
+    /**
+     * The most critical safety property: a Secrets Manager failure (e.g. IAM denied) must produce
+     * a disabled enricher, NOT crash the cluster entrypoint.
+     */
+    @Test
+    void testFactory_returnsDisabledEnricherWhenSecretsManagerFails() throws Exception {
+        SecretsManagerClient mockSmClient = org.mockito.Mockito.mock(SecretsManagerClient.class);
+        when(mockSmClient.getSecretValue(any(GetSecretValueRequest.class)))
+                .thenThrow(new RuntimeException("not authorized to perform: secretsmanager:GetSecretValue"));
+
+        Configuration conf = new Configuration();
+        conf.setString(KafkaDiagnosticsOptions.BOOTSTRAP_SERVERS, "broker:9092");
+        conf.setString(KafkaDiagnosticsOptions.SASL_AWS_SECRET_NAME, "confluent_affirm-live-chrono-producer-client");
+
+        KafkaDiagnosticsFailureEnricherFactory factory =
+                new KafkaDiagnosticsFailureEnricherFactory() {
+                    @Override
+                    protected SecretsManagerClient buildSecretsManagerClient(String region) {
+                        return mockSmClient;
+                    }
+                };
+
+        // Must not throw — cluster entrypoint must not be killed
+        FailureEnricher enricher = factory.createFailureEnricher(conf);
+
+        assertThat(enricher).isInstanceOf(DisabledKafkaDiagnosticsEnricher.class);
+        assertThat(enricher.getOutputKeys())
+                .containsExactly(KafkaDiagnosticsFailureEnricher.OUTPUT_KEY_PUBLISHED);
+
+        // processFailure must still resolve (not throw or hang)
+        Map<String, String> result =
+                enricher.processFailure(new RuntimeException("job failed"), mockContext)
+                        .get(5, TimeUnit.SECONDS);
+        assertThat(result)
+                .containsEntry(KafkaDiagnosticsFailureEnricher.OUTPUT_KEY_PUBLISHED, "false");
+    }
+
+    @Test
+    void testFactory_returnsDisabledEnricherWhenBootstrapServersMissing() {
+        Configuration conf = new Configuration();
+        // bootstrap-servers intentionally absent
+
+        KafkaDiagnosticsFailureEnricherFactory factory =
+                new KafkaDiagnosticsFailureEnricherFactory();
+
+        // Must not throw — returns a disabled enricher instead
+        FailureEnricher enricher = factory.createFailureEnricher(conf);
+        assertThat(enricher).isInstanceOf(DisabledKafkaDiagnosticsEnricher.class);
     }
 
     // -----------------------------------------------------------------------

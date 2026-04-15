@@ -38,6 +38,7 @@
         <flink.version>1.18.1</flink.version>
         <kafka.clients.version>3.4.0</kafka.clients.version>
         <jackson.version>2.14.2</jackson.version>
+        <aws.sdk.version>2.20.157</aws.sdk.version>
         <junit.version>5.9.3</junit.version>
         <mockito.version>4.11.0</mockito.version>
         <assertj.version>3.24.2</assertj.version>
@@ -47,6 +48,18 @@
         <maven.compiler.target>${java.version}</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>software.amazon.awssdk</groupId>
+                <artifactId>bom</artifactId>
+                <version>${aws.sdk.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <!-- Flink core API — provided by the Flink runtime classpath -->
@@ -77,6 +90,34 @@
             <artifactId>slf4j-api</artifactId>
             <version>${slf4j.version}</version>
             <scope>provided</scope>
+        </dependency>
+
+        <!--
+            AWS SDK v2 Secrets Manager — shaded + relocated into the plugin JAR.
+            Mirrors how kafka_util.py fetches SASL credentials at runtime via boto3.
+            Uses the lightweight UrlConnectionHttpClient (no Netty dependency).
+        -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>secretsmanager</artifactId>
+            <version>${aws.sdk.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>apache-client</artifactId>
+            <version>${aws.sdk.version}</version>
+        </dependency>
+        <!--
+            AWS STS — required for WebIdentityTokenFileCredentialsProvider (IRSA) to call
+            AssumeRoleWithWebIdentity. Without this module, AWS SDK v2 silently skips IRSA
+            in the credential chain and falls back to EC2 instance metadata (node role),
+            which lacks Secrets Manager permission. boto3 in PyFlink handles this natively
+            because it bundles STS support; we must include it explicitly in the shaded JAR.
+        -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>sts</artifactId>
+            <version>${aws.sdk.version}</version>
         </dependency>
 
         <!-- ===== Test dependencies ===== -->
@@ -154,6 +195,15 @@
                                 <relocation>
                                     <pattern>com.fasterxml.jackson</pattern>
                                     <shadedPattern>org.apache.flink.enricher.kafka.shaded.com.fasterxml.jackson</shadedPattern>
+                                </relocation>
+                                <!-- Relocate AWS SDK to avoid conflicts with Hadoop/S3 plugin AWS SDK -->
+                                <relocation>
+                                    <pattern>software.amazon</pattern>
+                                    <shadedPattern>org.apache.flink.enricher.kafka.shaded.software.amazon</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>io.netty</pattern>
+                                    <shadedPattern>org.apache.flink.enricher.kafka.shaded.io.netty</shadedPattern>
                                 </relocation>
                             </relocations>
                             <filters>

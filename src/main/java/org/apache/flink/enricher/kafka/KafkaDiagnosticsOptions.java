@@ -105,5 +105,61 @@ public final class KafkaDiagnosticsOptions {
                             "Maximum character length of the stack trace included in the diagnostics"
                                     + " message. Traces exceeding this are truncated. Default: 4096.");
 
+    // -------------------------------------------------------------------------
+    //  SASL / AWS Secrets Manager — mirrors kafka_util.py get_basic_config()
+    // -------------------------------------------------------------------------
+
+    /**
+     * AWS Secrets Manager secret name whose value is a JSON object with {@code username} and
+     * {@code password} keys — the same secret format used by the PyFlink app's
+     * {@code kafka_util.get_basic_config()}.
+     *
+     * <p>When set, the factory fetches the secret at startup and injects
+     * {@code security.protocol}, {@code sasl.mechanism}, and {@code sasl.jaas.config} into
+     * the Kafka producer properties automatically — no credentials in flink-conf.yaml.
+     *
+     * <p>Example prod value: {@code confluent_affirm-live-chrono-producer-client}
+     */
+    public static final ConfigOption<String> SASL_AWS_SECRET_NAME =
+            ConfigOptions.key("failure-enricher.kafka.sasl.aws-secret-name")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "AWS Secrets Manager secret name containing a JSON object with"
+                                    + " 'username' and 'password' keys for Kafka SASL authentication."
+                                    + " Mirrors the secret format used by kafka_util.get_basic_config().");
+
+    /**
+     * AWS region used to contact Secrets Manager when fetching SASL credentials.
+     * Defaults to {@code us-east-1} to match where Affirm's secrets live.
+     */
+    public static final ConfigOption<String> SASL_AWS_REGION =
+            ConfigOptions.key("failure-enricher.kafka.sasl.aws-region")
+                    .stringType()
+                    .defaultValue("us-east-1")
+                    .withDescription("AWS region for the Secrets Manager call. Default: us-east-1.");
+
+    /**
+     * Kafka {@code security.protocol} value injected when {@link #SASL_AWS_SECRET_NAME} is set.
+     * Must match the broker's listener configuration (Confluent Cloud requires {@code SASL_SSL}).
+     */
+    public static final ConfigOption<String> SECURITY_PROTOCOL =
+            ConfigOptions.key("failure-enricher.kafka.security-protocol")
+                    .stringType()
+                    .defaultValue("SASL_SSL")
+                    .withDescription(
+                            "Kafka security.protocol when SASL auth is used. Default: SASL_SSL.");
+
+    /**
+     * Kafka {@code sasl.mechanism} value injected when {@link #SASL_AWS_SECRET_NAME} is set.
+     * Confluent Cloud uses {@code PLAIN}; MSK SCRAM clusters use {@code SCRAM-SHA-512}.
+     */
+    public static final ConfigOption<String> SASL_MECHANISM =
+            ConfigOptions.key("failure-enricher.kafka.sasl-mechanism")
+                    .stringType()
+                    .defaultValue("PLAIN")
+                    .withDescription(
+                            "Kafka sasl.mechanism when SASL auth is used. Default: PLAIN.");
+
     private KafkaDiagnosticsOptions() {}
 }
