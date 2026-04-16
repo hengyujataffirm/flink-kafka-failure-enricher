@@ -27,12 +27,22 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
+import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse;
-import software.amazon.awssdk.http.apache.ApacheHttpClient;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.model.AssumeRoleWithWebIdentityRequest;
+import software.amazon.awssdk.services.sts.model.Credentials;
 
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.Map;
 import java.util.Properties;
 
@@ -237,13 +247,92 @@ public class KafkaDiagnosticsFailureEnricherFactory implements FailureEnricherFa
     }
 
     /**
-     * Builds an AWS Secrets Manager client using the URL-connection HTTP client (no Netty).
+     * Builds an AWS Secrets Manager client, explicitly using IRSA when the standard Kubernetes
+     * env vars ({@code AWS_ROLE_ARN} + {@code AWS_WEB_IDENTITY_TOKEN_FILE}) are present.
+     *
+     * <h3>Why not just use DefaultCredentialsProvider?</h3>
+     * The Maven Shade Plugin relocates bytecode class references (e.g.
+     * {@code software.amazon.awssdk.services.sts.StsClient} → {@code shaded.software.amazon...})
+     * but does <em>not</em> rewrite string literals used in {@code Class.forName()} calls.
+     * {@code DefaultCredentialsProvider} checks for STS availability via a string-based lookup;
+     * after shading that lookup fails with {@code ClassNotFoundException}, so IRSA is silently
+     * skipped and the credential chain falls through to EC2 instance metadata — picking up the
+     * Karpenter node role instead of the pod's IRSA role.
+     *
+     * <p>The fix: explicitly instantiate {@link WebIdentityTokenFileCredentialsProvider} with a
+     * hand-built {@link StsClient}. These are direct bytecode references that the shade plugin
+     * <em>does</em> relocate correctly, so the shaded STS client is found and the
+     * {@code AssumeRoleWithWebIdentity} call succeeds.
      *
      * <p>Protected to allow injection of a mock client in unit tests.
      */
     protected SecretsManagerClient buildSecretsManagerClient(String region) {
+        String roleArn = System.getenv("AWS_ROLE_ARN");
+        String tokenFile = System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE");
+
+        AwsCredentialsProvider credentialsProvider;
+        if (roleArn != null && !roleArn.isEmpty()
+                && tokenFile != null && !tokenFile.isEmpty()) {
+            // IRSA is configured on this pod. Manually call AssumeRoleWithWebIdentity using
+            // an explicit StsClient (direct bytecode reference — relocated by shade plugin).
+            //
+            // We cannot use DefaultCredentialsProvider here because it checks for the STS
+            // class via Class.forName("software.amazon.awssdk.services.sts.StsClient") — a
+            // string literal that the shade plugin does NOT rewrite — causing ClassNotFoundException,
+            // IRSA to be silently skipped, and the credential chain to fall through to EC2 IMDS
+            // (the Karpenter node role). Calling StsClient directly avoids this lookup entirely.
+            //
+            // AssumeRoleWithWebIdentity does not require pre-existing AWS credentials; the
+            // OIDC web-identity token from the pod's service account is the proof of identity.
+            // We use AnonymousCredentialsProvider to make that explicit.
+            //
+            // Since Secrets Manager is called only once at factory startup, static temporary
+            // credentials (valid 1 h by default) are sufficient.
+            LOG.info(
+                    "IRSA env vars detected (AWS_ROLE_ARN='{}'). Calling "
+                            + "AssumeRoleWithWebIdentity directly with explicit StsClient.",
+                    roleArn);
+            StsClient stsClient =
+                    StsClient.builder()
+                            .region(Region.of(region))
+                            .credentialsProvider(AnonymousCredentialsProvider.create())
+                            .httpClientBuilder(ApacheHttpClient.builder())
+                            .build();
+            try {
+                String webIdentityToken =
+                        new String(Files.readAllBytes(Paths.get(tokenFile)));
+                Credentials stsCreds =
+                        stsClient
+                                .assumeRoleWithWebIdentity(
+                                        AssumeRoleWithWebIdentityRequest.builder()
+                                                .roleArn(roleArn)
+                                                .roleSessionName("flink-kafka-enricher")
+                                                .webIdentityToken(webIdentityToken)
+                                                .build())
+                                .credentials();
+                credentialsProvider =
+                        StaticCredentialsProvider.create(
+                                AwsSessionCredentials.create(
+                                        stsCreds.accessKeyId(),
+                                        stsCreds.secretAccessKey(),
+                                        stsCreds.sessionToken()));
+                LOG.info("AssumeRoleWithWebIdentity succeeded — using IRSA credentials.");
+            } catch (java.io.IOException e) {
+                throw new RuntimeException(
+                        "Failed to read web identity token file: " + tokenFile, e);
+            } finally {
+                stsClient.close();
+            }
+        } else {
+            LOG.info(
+                    "IRSA env vars not set. Using DefaultCredentialsProvider "
+                            + "(will use EC2 instance metadata if no other credentials are configured).");
+            credentialsProvider = DefaultCredentialsProvider.create();
+        }
+
         return SecretsManagerClient.builder()
                 .region(Region.of(region))
+                .credentialsProvider(credentialsProvider)
                 .httpClientBuilder(ApacheHttpClient.builder())
                 .build();
     }
